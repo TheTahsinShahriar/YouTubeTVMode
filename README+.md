@@ -1,54 +1,55 @@
 <div align="center">
 
-<img src="icons/icon.png" alt="YouTube TV Mode" width="200" height="200">
+<img src="icons/icon.png" alt="YouTube TV Mode icon" width="96">
 
-# YouTube TV Mode - Technical Documentation
+# YouTube TV Mode: technical notes
 
-[← Back to Main README](README.md)
+[← Back to the README](README.md)
+
+[How it works](#how-it-works) • [Settings](#settings) • [Questions](#questions) • [Files](#files)
 
 </div>
 
----
+## How it works
 
-## Technical Deep Dive
+YouTube only serves its TV interface at `youtube.com/tv` to devices it takes for a TV. The extension sends YouTube links there and makes the browser look like one.
 
-### Architecture & Coordination
+1. `background.js` redirects YouTube pages to `/tv` as soon as they start loading.
+2. `rules.json` changes the browser's User-Agent to a Samsung TV's for those pages.
+3. `content.js` runs before the page and adds the scripts in `features/`.
 
-YouTube TV Mode is built using a modular, event-driven architecture designed to balance performance with deep page state awareness.
+### Settings menu and player menu
 
-#### **Layered Injection Model**
-1. **Content Script Coordinator**: Running at `document_start`, it synchronously injects feature modules before the browser has a chance to render the DOM or detect the User-Agent.
-2. **Feature Modules**: Isolated scripts (spoofing, thumbnails, remapping) that self-initialize and subscribe to a global message bus for reactive settings updates.
-3. **Settings Integration**: A specialized module that patches directly into the YouTube TV React-like internals to inject a native-feeling configurations UI.
+The TV interface runs its actions through a function called `resolveCommand`, found in `window._yttv`. `settingsIntegration.js` wraps that function, adds the extension's own actions and builds its menus from YouTube's own menu parts.
 
-### Key Technologies
+### Ads and the sidebar
 
-#### **Native Framework Patching (Settings & Popups)**
-To build menus that feel truly native, the extension hooks into `window._yttv`. By proxying and overriding the `resolveCommand` dispatch method, we intercept custom actions (e.g. `YTTVM_OPEN_SETTINGS`). Utilizing the `commandExecutorCommand.commands` wrapping patterns utilized by YouTube TV modals, we achieve fully interactive multi-level sub-menus.
+The interface is drawn from JSON that YouTube sends. `adblock.js` and `hideGuide.js` wrap `JSON.parse` and remove ads and hidden tabs before anything is drawn.
 
-#### **Network & Response Interception**
-- **Thumbnails:** The `highQualityThumbnails` feature overrides the global `fetch` function and the `HTMLImageElement.prototype.src` property descriptor. This rewrites thumbnail URLs on-the-fly (`hqdefault` to `maxresdefault`) without waiting for the DOM.
-- **Guide Filtering:** The `hideGuide` feature patches `JSON.parse` to intercept API responses. Guide entries are modified structurally before the React tree ever renders them.
+### Thumbnails
 
-#### **Smart Fullscreen Window State Tracking**
-Traditional HTML5 `requestFullscreen()` forces the browser to consume the `Escape` key, breaking TV app navigation. Switching to a background `chrome.windows.update({state: "fullscreen"})` preserves the `Escape` key for the web app. To prevent window-resizing jank upon exiting fullscreen, an event bridge immediately triggers `WINDOW_RESIZED`, allowing the background worker to seamlessly restore exact prior `top/left/width/height` window coordinates from memory.
+`highQualityThumbnails.js` rewrites image addresses to their `maxresdefault` version before they load.
 
-#### **CSP-Safe CSS Injection (Leanback Mode)**
-Instead of inline script injections that violate YouTube's strict Content Security Policy, Leanback mode dynamically evaluates and attaches a dedicated `<link rel="stylesheet">` extracted directly via valid DOM dataset extension URIs. 
+### Fullscreen
 
-#### **Key Interaction Shims**
-The TV interface uses complex event handling. Our **Key Remapping** module uses the capture phase of event propagation to ensure that reassigned keys (like Backspace to Escape/Back) are dispatched as fully synthetic `KeyboardEvent`s processed by YouTube's navigation logic.
+A page that goes fullscreen by itself loses the Escape key, which the TV interface needs. The extension makes the browser window fullscreen instead, as F11 does. It remembers the window's size and position and puts them back afterwards.
 
----
+### Keys
 
-## Settings Persistence
+`keyRemapping.js` catches Backspace and Space before YouTube does and sends Escape and Enter in their place. It leaves both alone in text boxes.
 
-Data is stored in `chrome.storage.local` and synchronized between the extension background, content scripts, and Page Context using a `Window.postMessage` bridge:
+### Leanback Mode
+
+YouTube's security policy blocks added inline styles, so the cursor is hidden with a stylesheet loaded from the extension.
+
+## Settings
+
+Settings are kept in `chrome.storage.local`. `content.js` passes them to the scripts in the page with `window.postMessage`.
 
 ```javascript
-// Example settings structure
 {
   "tvModeEnabled": true,
+  "adBlockEnabled": true,
   "forceResolutionEnabled": true,
   "autoFullscreenEnabled": true,
   "backgroundPlaybackEnabled": true,
@@ -63,59 +64,39 @@ Data is stored in `chrome.storage.local` and synchronized between the extension 
 }
 ```
 
----
+## Questions
 
-## Design Philosophy
+**Why does the page reload when I change some settings?**
+Ad Blocker, Force Highest Resolution, Background Playback, High Quality Thumbnails, Key Remapping and TV Mode itself have to start with the page. The others apply at once.
 
-The project follows a "Native Enhancement" philosophy:
-- **Visual Integration**: The settings UI uses YouTube's own component rendering engines (`overlayPanelItemListRenderer`, `compactLinkRenderer`) to look indistinguishable from first-party code.
-- **State Efficiency**: Features like Leanback and Guide updates apply smartly via message passing. Sub-menus (like the guide hider) feature a 'Dirty Flag' system ensuring reloads only execute post-modification upon menu closure.
-- **Glassmorphism**: The popup uses a premium frosted glass effect with a custom HSL color palette tailored for entertainment.
+**How does it keep playing in the background?**
+YouTube pauses when the page says it's hidden. The extension makes the page always report that it's visible.
 
----
+**Does it change normal YouTube?**
+With TV Mode on, YouTube links go to the TV interface. The features themselves only run there.
 
-## ❓ FAQ
+## Files
 
-### **Q: Why are some settings "Restart Required"?**
-**A:** Features that involve overriding core browser APIs (like `fetch`, `visibilityState`, or `User-Agent`) must be initialized at the very beginning of the page lifecycle. Changing these on a "live" page can cause inconsistent state or site crashes.
+| File | Job |
+| --- | --- |
+| `background.js` | Redirects and fullscreen |
+| `content.js` | Adds the features and passes settings along |
+| `settingsIntegration.js` | The settings and player menus |
+| `features/deviceSpoof.js` | Makes the browser look like a TV |
+| `features/adblock.js` | Ad Blocker |
+| `features/forceResolution.js` | Force Highest Resolution |
+| `features/backgroundPlayback.js` | Background Playback |
+| `features/leanbackMode.js`, `styles/leanback.css` | Leanback Mode |
+| `features/highQualityThumbnails.js` | High Quality Thumbnails |
+| `features/keyRemapping.js` | Key Remapping |
+| `features/playbackSpeed.js` | Keeps your speed between videos |
+| `features/hideGuide.js` | Hide Sidebar Contents |
+| `rules.json` | The User-Agent rule |
+| `popup/` | The toolbar popup |
+| `docs/` | The website |
 
-### **Q: How does playback continue in the background?**
-**A:** We conditionally shim the `visibilityState` and `hidden` properties of the `document`, as well as intercept the `visibilitychange` event. This tricks YouTube into thinking the tab is always active, preventing it from pausing.
+A new version is released by [a workflow](.github/workflows/release.yml) when the version in `manifest.json` changes on `main`.
 
-### **Q: Does this work on regular YouTube?**
-**A:** Redirection is active for all YouTube URLs if TV Mode is on. Individual features like Leanback Mode and Key Remapping are scoped specifically to the `/tv/` path to avoid breaking the standard desktop experience.
+## Credits
 
----
-## References
-
-This project utilizes architectural patterns and modified code snippets inspired by the [TizenTube](https://github.com/reisxd/TizenTube) repository.
-
----
-
-## Project Structure
-
-```
-YouTubeTVMode/
-├── manifest.json          # Manifest V3 Configuration
-├── background.js          # Redirection, Auto-Fullscreen, & Window Tracking
-├── content.js             # Feature Coordinator (Injection Engine & Messaging)
-├── settingsIntegration.js # UI Integration & Command Resolver Patching
-├── features/              # Feature Logic (Standalone Modules)
-│   ├── deviceSpoof.js
-│   ├── forceResolution.js
-│   ├── backgroundPlayback.js
-│   ├── leanbackMode.js
-│   ├── highQualityThumbnails.js
-│   ├── keyRemapping.js
-│   ├── playbackSpeed.js
-│   └── hideGuide.js
-├── styles/
-│   └── leanback.css       # Dedicated Cursor-Hiding Styles
-├── popup/                 # Toolbar Menu (HTML/JS)
-├── icons/                 # Project Assets
-└── rules.json             # Declarative Net Request Rules
-```
-
----
-
-[← Back to Main README](README.md)
+The ad blocker is adapted from [TizenTube](https://github.com/reisxd/TizenTube), and other parts follow its approach.
