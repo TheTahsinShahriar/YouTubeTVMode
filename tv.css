@@ -1,0 +1,6 @@
+/* Leanback Mode: hide the cursor and ignore the mouse. */
+html.yttvm-leanback,
+html.yttvm-leanback * {
+  cursor: none !important;
+  pointer-events: none !important;
+}

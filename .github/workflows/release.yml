@@ -49,7 +49,7 @@ jobs:
         if: steps.version_check.outputs.exists == 'false'
         run: |
           mkdir dist
-          cp -r manifest.json background.js content.js rules.json settingsIntegration.js features icons styles popup LICENSE README.md dist/
+          cp -r manifest.json background.js routes.js updater.js content.js page.js tv.css rules.json vendor icons popup LICENSE README.md dist/
           
           # Create ZIP
           cd dist

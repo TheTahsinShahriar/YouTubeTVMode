@@ -1,156 +1,110 @@
-// Content Script - Feature Coordinator
-// Conditionally injects features based on TV Mode state
+// Runs beside the page: reads settings, starts TizenTube and talks to the extension.
+// page.js does the work inside the page. The two talk through events.
 
-(() => {
-    'use strict';
+const DEFAULTS = {
+  autoFullscreenEnabled: true,
+  backgroundPlaybackEnabled: true,
+  highQualityThumbnailsEnabled: true,
+  keyRemappingEnabled: true,
+  leanbackModeEnabled: false,
+  miniPlayerEnabled: true
+};
 
-    // Helper: Inject script into page context
-    function injectScript(src) {
-        console.log(`[Content Script] Injecting: ${src}`);
-        const script = document.createElement('script');
-        script.src = chrome.runtime.getURL(src);
-        script.onload = () => {
-            script.remove();
-            console.log(`[Content Script] Loaded: ${src}`);
-        };
-        script.onerror = () => {
-            console.error(`[Content Script] Failed to load: ${src}`);
-        };
-        (document.head || document.documentElement).appendChild(script);
-    }
+const tell = (name, detail) =>
+  document.dispatchEvent(new CustomEvent(`yttvm-${name}`, { detail: JSON.stringify(detail) }));
+const listen = (name, run) =>
+  document.addEventListener(`yttvm-${name}`, (event) => run(event.detail && JSON.parse(event.detail)));
+// Fails when the extension was reloaded or updated while the page stayed open.
+const send = (message) => chrome.runtime?.id && chrome.runtime.sendMessage(message);
 
-    // Check if we're on YouTube TV
-    const isTVUrl = window.location.href.includes('youtube.com/tv');
+// ── Settings ──
 
-    // For document_start timing, inject scripts synchronously ASAP
-    if (isTVUrl) {
-        console.log('[Content Script] TV URL detected, injecting core features immediately');
+const stored = chrome.storage.local.get(null);
 
-        // These must run at document_start to intercept early requests
-        injectScript('features/deviceSpoof.js');
-        injectScript('features/highQualityThumbnails.js'); // Must run early to intercept fetch
+async function sendSettings() {
+  tell('settings', await chrome.storage.local.get(DEFAULTS));
+}
+stored.then(sendSettings);
+chrome.storage.onChanged.addListener((changes) => {
+  if (Object.keys(changes).some((key) => key in DEFAULTS)) sendSettings();
+});
 
-        // Conditional features: only inject if enabled
-        chrome.storage.local.get(['backgroundPlaybackEnabled'], (result) => {
-            // Background playback: only inject when enabled (default: on)
-            if (result.backgroundPlaybackEnabled !== false) {
-                injectScript('features/backgroundPlayback.js');
-            }
-        });
+listen('save', (settings) => {
+  for (const [key, value] of Object.entries(settings)) {
+    if (key in DEFAULTS) chrome.storage.local.set({ [key]: value === true });
+  }
+});
 
-        // These can load slightly later but still early
-        // Pass leanback CSS URL to page context (leanbackMode.js needs it)
-        document.documentElement.dataset.yttvmLeanbackCss = chrome.runtime.getURL('styles/leanback.css');
-        injectScript('features/leanbackMode.js');
-        injectScript('features/adblock.js');
-        injectScript('features/forceResolution.js');
-        injectScript('features/keyRemapping.js');
-        injectScript('features/playbackSpeed.js');
-        injectScript('features/hideGuide.js');
+// ── TizenTube ──
 
-        injectScript('settingsIntegration.js');
-    }
+const CONFIG = 'ytaf-configuration';
+const SIDEBAR_IDS = {
+  SEARCH: 'search',
+  WHAT_TO_WATCH: 'FEtopics',
+  TROPHY: 'FEtopics_sports',
+  NEWS: 'FEtopics_news',
+  YOUTUBE_MUSIC: 'FEtopics_music',
+  BROADCAST: 'FEtopics_podcasts',
+  CLAPPERBOARD: 'FEtopics_movies',
+  LIVE: 'FEtopics_live',
+  GAMING: 'FEtopics_gaming',
+  SUBSCRIPTIONS: 'FEsubscriptions',
+  TAB_LIBRARY: 'FElibrary',
+  TAB_MORE: 'FEtopics_more'
+};
 
-    // Notify background when window resizes (triggers fullscreen-exit restore)
-    let resizeTimer;
-    window.addEventListener('resize', () => {
-        clearTimeout(resizeTimer);
-        resizeTimer = setTimeout(() => {
-            try {
-                chrome.runtime.sendMessage({ type: 'WINDOW_RESIZED' }, () => {
-                    // Suppress unchecked runtime.lastError warnings / context invalidation warnings
-                    const err = chrome.runtime.lastError;
-                });
-            } catch (e) {
-                // Suppress "Extension context invalidated" errors
-            }
-        }, 100);
-    });
+// TizenTube keeps its own settings. The first time, fill them from the settings that
+// version 1 of this extension had for the same features.
+function fillConfig(old) {
+  if (localStorage.getItem(CONFIG)) return;
+  localStorage.setItem(CONFIG, JSON.stringify({
+    enableAdBlock: old.adBlockEnabled !== false,
+    preferredVideoQuality: old.forceResolutionEnabled !== false ? '2160p' : 'auto',
+    enableSpeedControlsButton: old.playbackSpeedEnabled !== false,
+    speedSettingsIncrement: old.speedIncrement || 0.25,
+    videoSpeed: old.playbackSpeed || 1,
+    disabledSidebarContents: (old.disabledSidebarContents ?? []).map((icon) => SIDEBAR_IDS[icon]).filter(Boolean)
+  }));
+}
 
-    // Listen for storage changes
-    chrome.storage.onChanged.addListener((changes, area) => {
-        if (area === 'local') {
-            // Features that require page reload (script injection needed)
-            const reloadRequiredFeatures = [
-                'tvModeEnabled',
-                'forceResolutionEnabled',
-                'backgroundPlaybackEnabled',
-                'highQualityThumbnailsEnabled',
-                'keyRemappingEnabled',
-                'adBlockEnabled'
-            ];
+// page.js runs the saved copy. If YouTube's security policy ever stops it from doing so,
+// the bundled copy runs instead: Chrome lets an extension run its own files regardless.
+listen('ready', async () => {
+  const { script, badVersion, ...old } = await stored;
+  fillConfig(old);
 
-            // Features that apply instantly via postMessage (no reload needed)
-            const instantApplyFeatures = [
-                'autoFullscreenEnabled',
-                'leanbackModeEnabled',
-                'playbackSpeed',
-                'speedIncrement',
-                'disabledSidebarContents'
-            ];
+  let result = 'refused';
+  listen('result', (value) => { result = value; });
+  if (script && script.version !== badVersion) tell('run', script.code);
 
-            // Check if reload is needed
-            if (reloadRequiredFeatures.some(key => changes[key])) {
-                console.log('[YouTube TV Mode] Settings changed, reloading page...');
-                setTimeout(() => window.location.reload(), 100);
-            }
-            // For instant-apply features, notify page scripts
-            else if (instantApplyFeatures.some(key => changes[key])) {
-                Object.keys(changes).forEach(key => {
-                    window.postMessage({
-                        source: 'yttvm-settings-change',
-                        key,
-                        value: changes[key].newValue
-                    }, '*');
-                });
-            }
-        }
-    });
+  if (result === 'refused') {
+    send('run-bundled');
+  } else if (result === 'broken') {
+    await chrome.storage.local.set({ badVersion: script.version });
+    location.reload();
+  }
+});
 
-    // Message relay between page scripts and extension storage
-    window.addEventListener('message', (event) => {
-        if (event.source !== window || !event.data || event.data.source !== 'yttvm-page') {
-            return;
-        }
+// YouTube's security policy stops the page from reaching SponsorBlock, so page.js
+// passes those requests here.
+listen('fetch', async ({ id, url }) => {
+  if (new URL(url).origin !== 'https://sponsor.ajay.app') return;
+  try {
+    const response = await fetch(url, { credentials: 'omit' });
+    tell('fetched', { id, status: response.status, body: await response.text() });
+  } catch {
+    tell('fetched', { id });
+  }
+});
 
-        if (event.data.type === 'GET_SETTINGS') {
-            // Read all settings from storage
-            console.log('[YouTube TV Mode Content] Getting settings from storage');
-            chrome.storage.local.get(null, (result) => {
-                console.log('[YouTube TV Mode Content] Sending settings to page:', result);
+// ── Window ──
 
-                // Send settings response (for settingsIntegration.js and hideGuide.js)
-                window.postMessage({
-                    source: 'yttvm-content',
-                    type: 'SETTINGS_RESPONSE',
-                    settings: result
-                }, '*');
+// Animation frames only run in a visible tab, so a tab opened in the background waits.
+const reloaded = performance.getEntriesByType('navigation')[0]?.type === 'reload';
+if (!reloaded) requestAnimationFrame(() => send('shown'));
 
-                // Also send initial state for instant-apply features
-                window.postMessage({
-                    source: 'yttvm-settings-change',
-                    key: 'leanbackModeEnabled',
-                    value: result.leanbackModeEnabled === true
-                }, '*');
-                window.postMessage({
-                    source: 'yttvm-settings-change',
-                    key: 'disabledSidebarContents',
-                    value: result.disabledSidebarContents || []
-                }, '*');
-                window.postMessage({
-                    source: 'yttvm-settings-change',
-                    key: 'playbackSpeed',
-                    value: result.playbackSpeed || 1.0
-                }, '*');
-
-            });
-        } else if (event.data.type === 'SET_SETTINGS') {
-            // Save settings to storage
-            console.log('[YouTube TV Mode Content] Saving settings to storage:', event.data.settings);
-            chrome.storage.local.set(event.data.settings, () => {
-                console.log('[YouTube TV Mode Content] Settings saved successfully');
-            });
-        }
-    });
-
-})();
+let resizeTimer;
+window.addEventListener('resize', () => {
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(send, 100, 'resized');
+});

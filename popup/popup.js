@@ -1,25 +1,23 @@
-// Popup Logic - TV Mode Toggle
+const tvMode = document.getElementById('tvMode');
+const statusLine = document.getElementById('status');
+const check = document.getElementById('check');
 
-document.addEventListener('DOMContentLoaded', () => {
-    const tvModeToggle = document.getElementById('tvModeToggle');
-    const statusText = document.getElementById('statusText');
+chrome.storage.local.get({ tvModeEnabled: true }).then(({ tvModeEnabled }) => {
+  tvMode.checked = tvModeEnabled;
+});
+tvMode.addEventListener('change', () => chrome.storage.local.set({ tvModeEnabled: tvMode.checked }));
 
-    const updateStatusText = (enabled) => {
-        statusText.textContent = enabled ? 'TV Mode Active' : 'Enable YouTube TV interface';
-    };
+function showStatus({ version, checkedAt, updateFailed }) {
+  let checked = 'Not checked for updates yet';
+  if (updateFailed) checked = 'The last update check failed';
+  else if (checkedAt) checked = `Checked ${new Date(checkedAt).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}`;
+  statusLine.textContent = `Features ${version}. ${checked}.`;
+}
+chrome.runtime.sendMessage('status').then(showStatus);
 
-    // Load current TV Mode state
-    chrome.storage.local.get(['tvModeEnabled'], (result) => {
-        if (chrome.runtime.lastError) return;
-        const enabled = result.tvModeEnabled !== false; // Default: true
-        tvModeToggle.checked = enabled;
-        updateStatusText(enabled);
-    });
-
-    // Save TV Mode state on change
-    tvModeToggle.addEventListener('change', () => {
-        const enabled = tvModeToggle.checked;
-        chrome.storage.local.set({ tvModeEnabled: enabled });
-        updateStatusText(enabled);
-    });
+check.addEventListener('click', async () => {
+  check.disabled = true;
+  statusLine.textContent = 'Checking for updates…';
+  showStatus(await chrome.runtime.sendMessage('update'));
+  check.disabled = false;
 });

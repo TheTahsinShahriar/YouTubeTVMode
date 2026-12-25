@@ -1,135 +1,91 @@
-// Background Service Worker - TV Mode URL Redirection & Auto Fullscreen
+import { route } from './routes.js';
+import { update, status, runBundled } from './updater.js';
 
-// Saved window states: when we fullscreen a window, we save its previous
-// state/size/position so we can restore it when the user exits fullscreen.
-const savedWindowStates = new Map();
+const getSetting = async (key) => (await chrome.storage.local.get({ [key]: true }))[key];
 
-// ── Restore window state when user exits fullscreen ──────────────────────
-function restoreWindowIfNeeded(windowId) {
-  if (windowId === chrome.windows.WINDOW_ID_NONE) return;
-  const saved = savedWindowStates.get(windowId);
-  if (!saved) return;
+// ── TV Mode ──
 
-  chrome.windows.get(windowId, (win) => {
-    if (chrome.runtime.lastError) {
-      savedWindowStates.delete(windowId);
-      return;
-    }
-    if (win.state === 'fullscreen') return; // Still fullscreen
-
-    // Exited fullscreen — restore saved state
-    savedWindowStates.delete(windowId);
-    if (saved.state === 'maximized') {
-      chrome.windows.update(windowId, { state: 'maximized' });
-    } else {
-      chrome.windows.update(windowId, {
-        state: 'normal',
-        top: saved.top,
-        left: saved.left,
-        width: saved.width,
-        height: saved.height
-      });
-    }
-  });
+async function redirect(tabId, address) {
+  if (!address) return;
+  const target = await route(address, await getSetting('tvModeEnabled'));
+  if (target) chrome.tabs.update(tabId, { url: target });
 }
 
-// Event-based triggers
-chrome.windows.onFocusChanged.addListener(restoreWindowIfNeeded);
-chrome.windows.onRemoved.addListener((windowId) => savedWindowStates.delete(windowId));
-chrome.tabs.onActivated.addListener((info) => restoreWindowIfNeeded(info.windowId));
+chrome.tabs.onUpdated.addListener((tabId, change, tab) => {
+  if (change.status === 'loading' || change.url) redirect(tabId, tab.url);
+});
 
-// Content script trigger: fires immediately when window resizes (F11 exit)
-chrome.runtime.onMessage.addListener((msg, sender) => {
-  if (msg?.type === 'WINDOW_RESIZED' && sender.tab?.windowId) {
-    restoreWindowIfNeeded(sender.tab.windowId);
+chrome.storage.onChanged.addListener(async (changes) => {
+  if (!changes.tvModeEnabled) return;
+  for (const tab of await chrome.tabs.query({ url: '*://*.youtube.com/*' })) {
+    redirect(tab.id, tab.url);
+    if (!changes.tvModeEnabled.newValue) leaveFullscreen(tab.windowId);
   }
 });
 
-// ── Tab update handler ───────────────────────────────────────────────────
-chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
-  // Phase 1: Redirect as EARLY as possible — fires as soon as navigation starts.
-  if (changeInfo.status === 'loading' && tab.url) {
-    chrome.storage.local.get(['tvModeEnabled'], (result) => {
-      const tvMode = result.tvModeEnabled !== false;
+// ── Fullscreen ──
+// The window goes fullscreen, not the page, so that Escape still reaches the page.
+// What the window was like before is kept in session storage, because Chrome stops
+// this worker when it is idle.
 
-      let url;
-      try { url = new URL(tab.url); } catch { return; }
-      const isYouTube = url.hostname === 'www.youtube.com' || url.hostname === 'youtube.com' || url.hostname === 'm.youtube.com';
-      if (!isYouTube) return;
+const windowKey = (id) => `window${id}`;
 
-      const isTVUrl = url.pathname === '/tv' || url.pathname.startsWith('/tv/');
-      const isStandardUrl = !isTVUrl;
+async function enterFullscreen(windowId) {
+  if (!(await getSetting('autoFullscreenEnabled'))) return;
+  const { state, top, left, width, height } = await chrome.windows.get(windowId);
+  if (state === 'fullscreen') return;
+  await chrome.storage.session.set({
+    [windowKey(windowId)]: state === 'maximized' ? { state } : { state: 'normal', top, left, width, height }
+  });
+  await chrome.windows.update(windowId, { state: 'fullscreen' });
+}
 
-      if (tvMode && isStandardUrl) {
-        let newUrl;
-        if (url.pathname === '/' || url.pathname === '') {
-          newUrl = url.origin + '/tv' + url.search + url.hash;
-        } else if (url.pathname === '/watch') {
-          newUrl = url.origin + '/tv#/watch' + url.search + url.hash;
-        } else if (url.pathname === '/results') {
-          newUrl = url.origin + '/tv#/search' + url.search + url.hash;
-        } else {
-          newUrl = url.origin + '/tv#' + url.pathname + url.search + url.hash;
-        }
-        if (newUrl !== tab.url) {
-          console.log(`[TV Mode] Redirecting: ${tab.url} → ${newUrl}`);
-          chrome.tabs.update(tabId, { url: newUrl });
-        }
-      } else if (!tvMode && isTVUrl) {
-        let newUrl;
-        if (url.hash.startsWith('#/')) {
-          const hashPath = url.hash.substring(1);
-          try {
-            const innerUrl = new URL(hashPath, url.origin);
-            let targetPath = innerUrl.pathname;
-            if (targetPath === '/search') {
-              targetPath = '/results';
-            }
-            newUrl = url.origin + targetPath + innerUrl.search + innerUrl.hash;
-          } catch {
-            newUrl = url.origin + '/';
-          }
-        } else {
-          const pathWithoutTV = url.pathname.replace(/^\/tv/, '');
-          newUrl = url.origin + (pathWithoutTV || '/') + url.search + url.hash;
-        }
-        if (newUrl !== tab.url) {
-          console.log(`[TV Mode] Redirecting: ${tab.url} → ${newUrl}`);
-          chrome.tabs.update(tabId, { url: newUrl });
-        }
-      }
-    });
-  }
+async function restoreWindow(windowId) {
+  const key = windowKey(windowId);
+  const saved = (await chrome.storage.session.get(key))[key];
+  if (!saved || (await chrome.windows.get(windowId)).state === 'fullscreen') return;
+  await chrome.storage.session.remove(key);
+  await chrome.windows.update(windowId, saved);
+}
 
-  // Phase 2: Fullscreen AFTER page is ready.
-  if (changeInfo.status === 'complete' && tab.url) {
-    chrome.storage.local.get(['tvModeEnabled', 'autoFullscreenEnabled'], (result) => {
-      const tvMode = result.tvModeEnabled !== false;
-      const autoFullscreen = result.autoFullscreenEnabled !== false;
+async function leaveFullscreen(windowId) {
+  const key = windowKey(windowId);
+  if (!(await chrome.storage.session.get(key))[key]) return;
+  await chrome.windows.update(windowId, { state: 'normal' });
+  await restoreWindow(windowId);
+}
 
-      let url;
-      try { url = new URL(tab.url); } catch { return; }
-      const isYouTube = url.hostname === 'www.youtube.com' || url.hostname === 'youtube.com' || url.hostname === 'm.youtube.com';
-      if (!isYouTube) return;
+chrome.windows.onRemoved.addListener((id) => chrome.storage.session.remove(windowKey(id)));
 
-      const isTVUrl = url.pathname === '/tv' || url.pathname.startsWith('/tv/');
+// ── Messages ──
 
-      if (tvMode && isTVUrl && autoFullscreen) {
-        // Save window state BEFORE fullscreening so we can restore it
-        chrome.windows.get(tab.windowId, (win) => {
-          if (chrome.runtime.lastError) return;
-          if (win.state === 'fullscreen') return; // Already fullscreen
-
-          savedWindowStates.set(tab.windowId, {
-            state: win.state,
-            top: win.top,
-            left: win.left,
-            width: win.width,
-            height: win.height
-          });
-          chrome.windows.update(tab.windowId, { state: 'fullscreen' });
-        });
-      }
-    });
+chrome.runtime.onMessage.addListener((message, { tab }, reply) => {
+  switch (message) {
+    case 'shown':
+      enterFullscreen(tab.windowId);
+      break;
+    case 'resized':
+      restoreWindow(tab.windowId);
+      break;
+    case 'run-bundled':
+      runBundled(tab.id);
+      break;
+    case 'status':
+      status().then(reply);
+      return true;
+    case 'update':
+      update().then(status).then(reply);
+      return true;
   }
 });
+
+// ── Updates ──
+
+chrome.runtime.onInstalled.addListener(async () => {
+  // A new version of the extension may bring a newer bundled copy than the saved one.
+  await chrome.storage.local.remove('script');
+  chrome.alarms.create('update', { periodInMinutes: 12 * 60 });
+  update();
+});
+chrome.runtime.onStartup.addListener(update);
+chrome.alarms.onAlarm.addListener(update);
